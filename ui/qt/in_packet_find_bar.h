@@ -43,6 +43,8 @@ public:
     void showAnimated();
     void hideAnimated();
     void focusSearchField();
+    /** Searches again after the tree has been replaced. */
+    void treeChanged();
 
     bool isOpen() const { return is_open_; }
 

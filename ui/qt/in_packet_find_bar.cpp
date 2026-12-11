@@ -232,6 +232,12 @@ void InPacketFindBar::onTextChanged(const QString &)
     updateFindButtonState();
 }
 
+void InPacketFindBar::treeChanged()
+{
+    // The matches index the old tree.
+    performSearch();
+}
+
 void InPacketFindBar::performSearch()
 {
     const QString pattern = ui_->search_edit_->text();
