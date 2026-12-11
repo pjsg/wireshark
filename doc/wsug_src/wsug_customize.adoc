@@ -1948,6 +1948,8 @@ Most UATs are stored in the
 
 * <<ChIKEv2DecryptionSection,IKEv2 decryption table>> (ikev2_decryption_table)
 
+* <<ChIPFIXEnterpriseFields,IPFIX Enterprise-Specific Fields>> (ipfix_enterprise_fields)
+
 * <<ChStatIOGraphs,I/O Graphs>> (io_graphs)
 
 * <<ChStatPlots,Plots>> (plots)
@@ -2270,6 +2272,86 @@ length must meet the requirement of the integrity algorithm selected.
 
 Integrity Algorithm::
 Integrity algorithm of the IKE_SA.
+
+[#ChIPFIXEnterpriseFields]
+
+=== IPFIX Enterprise-Specific Fields
+
+An IPFIX exporter can send Information Elements that belong to its own
+Private Enterprise Number (PEN). Wireshark decodes the elements of some
+enterprises; it shows those of others only as bytes. This table names such
+elements and gives their data types, so that Wireshark decodes them and
+adds a field for each, `cflow.pie.<PEN>.<name>`, to filter on.
+Elements that Wireshark already decodes are not affected.
+
+This table is a user table, as described in <<ChUserTable>>, with the
+following fields:
+
+PEN::
+The Private Enterprise Number.
+
+Element ID::
+The Information Element ID, from 0 to 32767, without the enterprise bit.
+
+Name::
+The name of the Information Element. It can contain letters, digits,
+hyphens and underscores.
+
+Type::
+The abstract data type of the Information Element, as defined in RFC 7012
+section 3.1: octetArray, unsigned8, unsigned16, unsigned32, unsigned64,
+signed8, signed16, signed32, signed64, float32, float64, boolean,
+macAddress, string, dateTimeSeconds, dateTimeMilliseconds,
+dateTimeMicroseconds, dateTimeNanoseconds, ipv4Address or ipv6Address.
+The types unsignedInteger and integer take an integer of any length from
+1 to 8 octets. The type fixedPoint takes an unsigned fixed-point number of
+1 to 8 octets, with the number of bits before the binary point given as
+its scale. The type bit names one bit of the element with the same PEN and
+Element ID, as described below.
+
+Scale::
+For a numeric type, a number the value is multiplied by before it is
+shown. For example, a value counted in units of 100 µs has the scale
+0.0001 and the units "secs". The field then holds the scaled value as a
+floating-point number, and filters compare against the scaled value.
+For fixedPoint, the number of bits before the binary point, from 0 to 64:
+with 16, a 4-octet value 0x00018000 is 1.5. For bit, the number of the
+bit. Leave it empty for no scale.
+
+Units::
+For a numeric type, the units of the value after scaling, shown after
+the value. Leave it empty for none.
+
+Description::
+A description of the Information Element.
+
+For example, these records in the `ipfix_enterprise_fields` file describe
+two of the elements of PSKReporter (PEN 30351):
+
+----
+"30351","1","senderCallsign","string","","","The callsign of the sender of the transmission."
+"30351","5","frequency","unsignedInteger","","Hz","The frequency of the transmission in Hertz."
+----
+
+An element of type unsigned8, unsigned16, unsigned32, unsigned64 or
+unsignedInteger can hold flags. A record of type bit names one of them,
+and gives its number as the scale: bit 0 is the most significant bit of
+the type, so the bits of an unsigned8 are numbered 0 to 7 and those of an
+unsignedInteger 0 to 63. A value sent in fewer octets than its type has
+the same bits set. Wireshark shows the bits below the element, and adds a
+field for each, `cflow.pie.<PEN>.<element name>.<bit name>`. It shows the
+element itself in hexadecimal, unless it has a scale or units. For example:
+
+----
+"30351","11","informationSource","unsigned8","","","Flags"
+"30351","11","automatic","bit","7","","Automatic"
+"30351","11","qso","bit","6","","QSO"
+----
+
+These give the fields `cflow.pie.30351.informationSource.automatic` for the
+least significant bit, 0x01, and `cflow.pie.30351.informationSource.qso`
+for 0x02. A bit of an element that isn't in the table, or that its type
+doesn't have, is reported when the table is loaded.
 
 [#ChObjectIdentifiers]
 

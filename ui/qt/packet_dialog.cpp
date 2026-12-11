@@ -43,7 +43,8 @@ PacketDialog::PacketDialog(QWidget &parent, CaptureFile &cf, frame_data *fdata) 
     pref_packet_dialog_layout_(nullptr),
     proto_tree_(NULL),
     in_packet_find_bar_(nullptr),
-    data_source_tab_(NULL)
+    data_source_tab_(NULL),
+    fdata_(fdata)
 {
     ui->setupUi(this);
     loadGeometry(parent.width() * 4 / 5, parent.height() * 4 / 5);
@@ -206,6 +207,35 @@ void PacketDialog::setFindInPacketBarOpen(bool open)
     } else {
         in_packet_find_bar_->hideAnimated();
     }
+}
+
+void PacketDialog::redissect()
+{
+    if (!proto_tree_ || !data_source_tab_) {
+        return;
+    }
+
+    // The tree and the byte views point into the dissection.
+    proto_tree_->clear();
+    data_source_tab_->selectedFrameChanged(QList<int>());
+    in_packet_find_bar_->treeChanged();
+
+    if (fileClosed()) {
+        // There is nothing to dissect again. Leave the views empty, as
+        // fields in the dissection may be freed.
+        return;
+    }
+
+    epan_dissect_cleanup(&edt_);
+    epan_dissect_init(&edt_, cap_file_.capFile()->epan, true, true);
+    col_custom_prime_edt(&edt_, &(cap_file_.capFile()->cinfo));
+    epan_dissect_run(&edt_, cap_file_.capFile()->cd_t, &rec_,
+                     fdata_, &(cap_file_.capFile()->cinfo));
+    epan_dissect_fill_in_columns(&edt_, true, true);
+
+    proto_tree_->setRootNode(edt_.tree);
+    data_source_tab_->selectedFrameChanged(QList<int>() << 0);
+    in_packet_find_bar_->treeChanged();
 }
 
 PacketDialog::~PacketDialog()

@@ -137,10 +137,15 @@
 #include <epan/conversation.h>
 #include <epan/proto_data.h>
 #include <epan/tfs.h>
+#include <epan/uat.h>
+
+#include <math.h>
 #include <epan/unit_strings.h>
 #include <epan/iana-info.h>
 
 #include <wsutil/array.h>
+#include <wsutil/report_message.h>
+#include <wsutil/sign_ext.h>
 #include <wsutil/str_util.h>
 #include "packet-tcp.h"
 #include "packet-udp.h"
@@ -4341,6 +4346,632 @@ flow_process_textfield(proto_tree *pdutree, tvbuff_t *tvb, int offset, int bytes
 }
 
 
+/*
+ * Enterprise-specific Information Elements described by the user.
+ *
+ * An exporter can send Information Elements under its own Private
+ * Enterprise Number (RFC 7011 section 3.2).  Those that this dissector
+ * does not decode itself can be named and decoded through the
+ * "ipfix_enterprise_fields" UAT: a CSV file in the personal configuration
+ * directory, also editable in the CFLOW protocol preferences.  Each record
+ * gives a PEN, an element ID, a name, an abstract data type (RFC 7012
+ * section 3.1), for a numeric type a scale and units, and a description,
+ * and becomes the filterable field cflow.pie.<PEN>.<name>.  A value with
+ * a scale is multiplied by it and becomes an FT_DOUBLE.  For the type
+ * fixedPoint, an unsigned fixed-point number, the scale is the number of
+ * bits before the binary point.
+ */
+
+typedef enum {
+    IPFIX_UIE_OCTET_ARRAY,
+    IPFIX_UIE_UNSIGNED8,
+    IPFIX_UIE_UNSIGNED16,
+    IPFIX_UIE_UNSIGNED32,
+    IPFIX_UIE_UNSIGNED64,
+    IPFIX_UIE_UNSIGNED,         /* an unsigned integer of 1 to 8 octets */
+    IPFIX_UIE_SIGNED8,
+    IPFIX_UIE_SIGNED16,
+    IPFIX_UIE_SIGNED32,
+    IPFIX_UIE_SIGNED64,
+    IPFIX_UIE_SIGNED,           /* a signed integer of 1 to 8 octets */
+    IPFIX_UIE_FLOAT32,
+    IPFIX_UIE_FLOAT64,
+    IPFIX_UIE_BOOLEAN,
+    IPFIX_UIE_MAC_ADDRESS,
+    IPFIX_UIE_STRING,
+    IPFIX_UIE_DATE_TIME_SECONDS,
+    IPFIX_UIE_DATE_TIME_MILLISECONDS,
+    IPFIX_UIE_DATE_TIME_MICROSECONDS,
+    IPFIX_UIE_DATE_TIME_NANOSECONDS,
+    IPFIX_UIE_IPV4_ADDRESS,
+    IPFIX_UIE_IPV6_ADDRESS,
+    IPFIX_UIE_FIXED_POINT,      /* unsigned; the scale gives the integer bits */
+    IPFIX_UIE_BIT,              /* one bit of an unsigned field; the scale gives its number */
+    IPFIX_UIE_NUM_TYPES
+} ipfix_uie_type_t;
+
+static const value_string ipfix_uie_type_vals[] = {
+    { IPFIX_UIE_OCTET_ARRAY,             "octetArray" },
+    { IPFIX_UIE_UNSIGNED8,               "unsigned8" },
+    { IPFIX_UIE_UNSIGNED16,              "unsigned16" },
+    { IPFIX_UIE_UNSIGNED32,              "unsigned32" },
+    { IPFIX_UIE_UNSIGNED64,              "unsigned64" },
+    { IPFIX_UIE_UNSIGNED,                "unsignedInteger" },
+    { IPFIX_UIE_SIGNED8,                 "signed8" },
+    { IPFIX_UIE_SIGNED16,                "signed16" },
+    { IPFIX_UIE_SIGNED32,                "signed32" },
+    { IPFIX_UIE_SIGNED64,                "signed64" },
+    { IPFIX_UIE_SIGNED,                  "integer" },
+    { IPFIX_UIE_FLOAT32,                 "float32" },
+    { IPFIX_UIE_FLOAT64,                 "float64" },
+    { IPFIX_UIE_FIXED_POINT,             "fixedPoint" },
+    { IPFIX_UIE_BOOLEAN,                 "boolean" },
+    { IPFIX_UIE_MAC_ADDRESS,             "macAddress" },
+    { IPFIX_UIE_STRING,                  "string" },
+    { IPFIX_UIE_DATE_TIME_SECONDS,       "dateTimeSeconds" },
+    { IPFIX_UIE_DATE_TIME_MILLISECONDS,  "dateTimeMilliseconds" },
+    { IPFIX_UIE_DATE_TIME_MICROSECONDS,  "dateTimeMicroseconds" },
+    { IPFIX_UIE_DATE_TIME_NANOSECONDS,   "dateTimeNanoseconds" },
+    { IPFIX_UIE_IPV4_ADDRESS,            "ipv4Address" },
+    { IPFIX_UIE_IPV6_ADDRESS,            "ipv6Address" },
+    { IPFIX_UIE_BIT,                     "bit" },
+    { 0, NULL }
+};
+
+/* How each abstract data type is registered and decoded.  max_length 0
+ * means any length.  Integers may use fewer octets than their type
+ * (reduced-size encoding, RFC 7011 section 6.2). */
+typedef struct {
+    enum ftenum ftype;
+    int         display;
+    unsigned    encoding;
+    unsigned    min_length;
+    unsigned    max_length;
+} ipfix_uie_decode_t;
+
+static const ipfix_uie_decode_t ipfix_uie_decode[IPFIX_UIE_NUM_TYPES] = {
+    [IPFIX_UIE_OCTET_ARRAY]            = { FT_BYTES,         BASE_NONE,         ENC_NA,                         0,  0 },
+    [IPFIX_UIE_UNSIGNED8]              = { FT_UINT8,         BASE_DEC,          ENC_BIG_ENDIAN,                 1,  1 },
+    [IPFIX_UIE_UNSIGNED16]             = { FT_UINT16,        BASE_DEC,          ENC_BIG_ENDIAN,                 1,  2 },
+    [IPFIX_UIE_UNSIGNED32]             = { FT_UINT32,        BASE_DEC,          ENC_BIG_ENDIAN,                 1,  4 },
+    [IPFIX_UIE_UNSIGNED64]             = { FT_UINT64,        BASE_DEC,          ENC_BIG_ENDIAN,                 1,  8 },
+    [IPFIX_UIE_UNSIGNED]               = { FT_UINT64,        BASE_DEC,          ENC_BIG_ENDIAN,                 1,  8 },
+    [IPFIX_UIE_SIGNED8]                = { FT_INT8,          BASE_DEC,          ENC_BIG_ENDIAN,                 1,  1 },
+    [IPFIX_UIE_SIGNED16]               = { FT_INT16,         BASE_DEC,          ENC_BIG_ENDIAN,                 1,  2 },
+    [IPFIX_UIE_SIGNED32]               = { FT_INT32,         BASE_DEC,          ENC_BIG_ENDIAN,                 1,  4 },
+    [IPFIX_UIE_SIGNED64]               = { FT_INT64,         BASE_DEC,          ENC_BIG_ENDIAN,                 1,  8 },
+    [IPFIX_UIE_SIGNED]                 = { FT_INT64,         BASE_DEC,          ENC_BIG_ENDIAN,                 1,  8 },
+    [IPFIX_UIE_FLOAT32]                = { FT_FLOAT,         BASE_NONE,         ENC_BIG_ENDIAN,                 4,  4 },
+    /* float64 may be sent as a float32 (RFC 7011 section 6.2) */
+    [IPFIX_UIE_FLOAT64]                = { FT_DOUBLE,        BASE_NONE,         ENC_BIG_ENDIAN,                 4,  8 },
+    [IPFIX_UIE_BOOLEAN]                = { FT_UINT8,         BASE_DEC,          ENC_BIG_ENDIAN,                 1,  1 },
+    [IPFIX_UIE_MAC_ADDRESS]            = { FT_ETHER,         BASE_NONE,         ENC_NA,                         6,  6 },
+    [IPFIX_UIE_STRING]                 = { FT_STRING,        BASE_NONE,         ENC_UTF_8,                      0,  0 },
+    [IPFIX_UIE_DATE_TIME_SECONDS]      = { FT_ABSOLUTE_TIME, ABSOLUTE_TIME_UTC, ENC_TIME_SECS|ENC_BIG_ENDIAN,   4,  4 },
+    [IPFIX_UIE_DATE_TIME_MILLISECONDS] = { FT_ABSOLUTE_TIME, ABSOLUTE_TIME_UTC, ENC_TIME_MSECS|ENC_BIG_ENDIAN,  8,  8 },
+    [IPFIX_UIE_DATE_TIME_MICROSECONDS] = { FT_ABSOLUTE_TIME, ABSOLUTE_TIME_UTC, ENC_TIME_NTP|ENC_BIG_ENDIAN,    8,  8 },
+    [IPFIX_UIE_DATE_TIME_NANOSECONDS]  = { FT_ABSOLUTE_TIME, ABSOLUTE_TIME_UTC, ENC_TIME_NTP|ENC_BIG_ENDIAN,    8,  8 },
+    [IPFIX_UIE_IPV4_ADDRESS]           = { FT_IPv4,          BASE_NONE,         ENC_BIG_ENDIAN,                 4,  4 },
+    [IPFIX_UIE_IPV6_ADDRESS]           = { FT_IPv6,          BASE_NONE,         ENC_NA,                        16, 16 },
+    [IPFIX_UIE_FIXED_POINT]            = { FT_DOUBLE,        BASE_NONE,         ENC_BIG_ENDIAN,                 1,  8 },
+    /* Not an element: dissected as part of the element it belongs to */
+    [IPFIX_UIE_BIT]                    = { FT_BOOLEAN,       BASE_NONE,         ENC_BIG_ENDIAN,                 1,  8 },
+};
+
+/* Whether a type can have a scale and units */
+static bool
+ipfix_uie_is_numeric(unsigned type)
+{
+    switch (type) {
+    case IPFIX_UIE_UNSIGNED8:
+    case IPFIX_UIE_UNSIGNED16:
+    case IPFIX_UIE_UNSIGNED32:
+    case IPFIX_UIE_UNSIGNED64:
+    case IPFIX_UIE_UNSIGNED:
+    case IPFIX_UIE_SIGNED8:
+    case IPFIX_UIE_SIGNED16:
+    case IPFIX_UIE_SIGNED32:
+    case IPFIX_UIE_SIGNED64:
+    case IPFIX_UIE_SIGNED:
+    case IPFIX_UIE_FLOAT32:
+    case IPFIX_UIE_FLOAT64:
+    case IPFIX_UIE_FIXED_POINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* The number of bits in a type that can have bits, else 0 */
+static unsigned
+ipfix_uie_bit_width(unsigned type)
+{
+    switch (type) {
+    case IPFIX_UIE_UNSIGNED8:
+        return 8;
+    case IPFIX_UIE_UNSIGNED16:
+        return 16;
+    case IPFIX_UIE_UNSIGNED32:
+        return 32;
+    case IPFIX_UIE_UNSIGNED64:
+    case IPFIX_UIE_UNSIGNED:
+        return 64;
+    default:
+        return 0;
+    }
+}
+
+/* Parse the scale of a record.  An empty scale is no scale: *present is
+ * then false.  Returns false if the scale is not a number. */
+static bool
+ipfix_uie_parse_scale(const char *str, bool *present, double *scale)
+{
+    char *end;
+
+    *present = false;
+    *scale = 1.0;
+    if (str == NULL || str[0] == '\0') {
+        return true;
+    }
+    *scale = g_ascii_strtod(str, &end);
+    if (end == str || *end != '\0' || !isfinite(*scale)) {
+        return false;
+    }
+    *present = true;
+    return true;
+}
+
+/* One record of the UAT */
+typedef struct {
+    unsigned  pen;
+    unsigned  element_id;
+    char     *name;
+    unsigned  type;
+    char     *scale;
+    char     *units;
+    char     *description;
+} ipfix_uie_record_t;
+
+static ipfix_uie_record_t *ipfix_uie_records;
+static unsigned            ipfix_uie_num_records;
+
+/* A field registered for a record */
+typedef struct {
+    uint64_t         key;       /* (PEN << 16) | element ID, as pen_type */
+    int              hf_id;
+    ipfix_uie_type_t type;
+    bool             scaled;    /* added as an FT_DOUBLE */
+    double           scale;     /* for fixedPoint, the bits before the point */
+    const char      *name;      /* owned by the registered field */
+    unsigned         first_bit; /* the fields of its bits, which follow */
+    unsigned         num_bits;  /* in ipfix_uies */
+} ipfix_uie_t;
+
+static ipfix_uie_t      *ipfix_uies;
+static hf_register_info *ipfix_uie_hf;
+static unsigned          ipfix_uie_count;
+static GHashTable       *ipfix_uie_table;   /* &key -> ipfix_uie_t */
+
+static expert_field ei_cflow_user_field_bad_length;
+static int          ett_user_field_bits;
+
+UAT_DEC_CB_DEF(ipfix_uie, pen, ipfix_uie_record_t)
+UAT_DEC_CB_DEF(ipfix_uie, element_id, ipfix_uie_record_t)
+UAT_CSTRING_CB_DEF(ipfix_uie, name, ipfix_uie_record_t)
+UAT_VS_DEF(ipfix_uie, type, ipfix_uie_record_t, unsigned, IPFIX_UIE_OCTET_ARRAY, "octetArray")
+UAT_CSTRING_CB_DEF(ipfix_uie, scale, ipfix_uie_record_t)
+UAT_CSTRING_CB_DEF(ipfix_uie, units, ipfix_uie_record_t)
+UAT_CSTRING_CB_DEF(ipfix_uie, description, ipfix_uie_record_t)
+
+static void *
+ipfix_uie_copy_cb(void *n, const void *o, size_t siz _U_)
+{
+    ipfix_uie_record_t       *new_rec = (ipfix_uie_record_t *)n;
+    const ipfix_uie_record_t *old_rec = (const ipfix_uie_record_t *)o;
+
+    new_rec->pen         = old_rec->pen;
+    new_rec->element_id  = old_rec->element_id;
+    new_rec->name        = g_strdup(old_rec->name);
+    new_rec->type        = old_rec->type;
+    new_rec->scale       = g_strdup(old_rec->scale);
+    new_rec->units       = g_strdup(old_rec->units);
+    new_rec->description = g_strdup(old_rec->description);
+
+    return new_rec;
+}
+
+static bool
+ipfix_uie_update_cb(void *r, char **err)
+{
+    ipfix_uie_record_t *rec = (ipfix_uie_record_t *)r;
+    unsigned char       c;
+    bool                has_scale;
+    double              scale;
+
+    if (rec->pen == 0 || rec->pen == REVPEN) {
+        *err = ws_strdup_printf("The Private Enterprise Number can't be %u", rec->pen);
+        return false;
+    }
+    if (rec->element_id > 0x7fff) {
+        *err = g_strdup("The element ID must be from 0 to 32767");
+        return false;
+    }
+    if (rec->name == NULL || g_strstrip(rec->name)[0] == '\0') {
+        *err = g_strdup("The name can't be empty");
+        return false;
+    }
+    /* The name becomes part of a field name: check it here rather
+     * than fail when the field is registered. */
+    c = proto_check_field_name(rec->name);
+    if (c) {
+        if (g_ascii_isprint(c)) {
+            *err = ws_strdup_printf("The name can't contain '%c'", c);
+        } else {
+            *err = ws_strdup_printf("The name can't contain 0x%02x", c);
+        }
+        return false;
+    }
+    if (strchr(rec->name, '.')) {
+        *err = g_strdup("The name can't contain '.'");
+        return false;
+    }
+    if (rec->type >= IPFIX_UIE_NUM_TYPES) {
+        *err = g_strdup("Unknown data type");
+        return false;
+    }
+    if (rec->scale) {
+        g_strstrip(rec->scale);
+    }
+    if (rec->units) {
+        g_strstrip(rec->units);
+    }
+    if (!ipfix_uie_parse_scale(rec->scale, &has_scale, &scale)) {
+        *err = ws_strdup_printf("The scale \"%s\" isn't a number", rec->scale);
+        return false;
+    }
+    if (rec->type == IPFIX_UIE_BIT) {
+        if (!has_scale || scale < 0 || scale > 63 || scale != (double)(int)scale) {
+            *err = g_strdup("For bit, the scale is the number of the bit, from 0 for the most significant bit to 63");
+            return false;
+        }
+        if (rec->units && rec->units[0]) {
+            *err = g_strdup("A field of type bit can't have units");
+            return false;
+        }
+        *err = NULL;
+        return true;
+    }
+    if ((has_scale || (rec->units && rec->units[0])) && !ipfix_uie_is_numeric(rec->type)) {
+        *err = ws_strdup_printf("A field of type %s can't have a scale or units",
+                                val_to_str_const(rec->type, ipfix_uie_type_vals, "Unknown"));
+        return false;
+    }
+    if (rec->type == IPFIX_UIE_FIXED_POINT) {
+        if (scale < 0 || scale > 64 || scale != (double)(int)scale) {
+            *err = g_strdup("For fixedPoint, the scale is the number of bits before the binary point, from 0 to 64");
+            return false;
+        }
+    } else if (has_scale && scale == 0) {
+        *err = g_strdup("The scale can't be 0");
+        return false;
+    }
+
+    *err = NULL;
+    return true;
+}
+
+static void
+ipfix_uie_free_cb(void *r)
+{
+    ipfix_uie_record_t *rec = (ipfix_uie_record_t *)r;
+
+    g_free(rec->name);
+    g_free(rec->scale);
+    g_free(rec->units);
+    g_free(rec->description);
+}
+
+static void
+ipfix_uie_deregister(void)
+{
+    if (ipfix_uie_table) {
+        g_hash_table_destroy(ipfix_uie_table);
+        ipfix_uie_table = NULL;
+    }
+    if (ipfix_uie_hf) {
+        for (unsigned i = 0; i < ipfix_uie_count; i++) {
+            proto_deregister_field(proto_netflow, ipfix_uies[i].hf_id);
+        }
+        /* Registered fields keep pointing into these until the
+         * deregistered fields are freed. */
+        proto_add_deregistered_data(ipfix_uie_hf);
+        proto_add_deregistered_data(ipfix_uies);
+        ipfix_uie_hf = NULL;
+        ipfix_uies = NULL;
+        ipfix_uie_count = 0;
+    }
+}
+
+static void
+ipfix_uie_post_update_cb(void)
+{
+    GHashTable *names;
+
+    ipfix_uie_deregister();
+
+    if (ipfix_uie_num_records == 0) {
+        return;
+    }
+
+    ipfix_uie_table = g_hash_table_new(g_int64_hash, g_int64_equal);
+    names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    ipfix_uies = g_new0(ipfix_uie_t, ipfix_uie_num_records);
+    ipfix_uie_hf = g_new0(hf_register_info, ipfix_uie_num_records);
+
+    for (unsigned i = 0; i < ipfix_uie_num_records; i++) {
+        const ipfix_uie_record_t *rec = &ipfix_uie_records[i];
+        const ipfix_uie_decode_t *dec = &ipfix_uie_decode[rec->type];
+        ipfix_uie_t              *uie = &ipfix_uies[ipfix_uie_count];
+        hf_register_info         *hf  = &ipfix_uie_hf[ipfix_uie_count];
+        char                     *abbrev;
+
+        if (rec->type == IPFIX_UIE_BIT) {
+            continue;
+        }
+
+        /* Of two records for the same element, or giving the same
+         * name to two elements of one enterprise, use the first. */
+        uie->key = ((uint64_t)rec->pen << 16) | rec->element_id;
+        if (g_hash_table_contains(ipfix_uie_table, &uie->key)) {
+            continue;
+        }
+        abbrev = ws_strdup_printf("cflow.pie.%u.%s", rec->pen, rec->name);
+        if (g_hash_table_contains(names, abbrev)) {
+            g_free(abbrev);
+            continue;
+        }
+        g_hash_table_add(names, g_strdup(abbrev));
+
+        uie->hf_id = -1;
+        uie->type  = (ipfix_uie_type_t)rec->type;
+        uie->name  = g_strdup(rec->name);
+        /* Checked by ipfix_uie_update_cb() */
+        ipfix_uie_parse_scale(rec->scale, &uie->scaled, &uie->scale);
+        if (rec->type == IPFIX_UIE_FIXED_POINT) {
+            uie->scaled = true;
+            if (rec->scale == NULL || rec->scale[0] == '\0') {
+                uie->scale = 0;
+            }
+        }
+
+        hf->p_id           = &uie->hf_id;
+        hf->hfinfo.name    = uie->name;
+        hf->hfinfo.abbrev  = abbrev;
+        hf->hfinfo.type    = uie->scaled ? FT_DOUBLE : dec->ftype;
+        hf->hfinfo.display = uie->scaled ? BASE_NONE : dec->display;
+        hf->hfinfo.strings = NULL;
+        if (rec->units && rec->units[0]) {
+            /* Allocated, as the strings of a deregistered field are
+             * freed with it. */
+            unit_name_string *units = g_new0(unit_name_string, 1);
+            units->singular = ws_strdup_printf(" %s", rec->units);
+            hf->hfinfo.strings  = units;
+            hf->hfinfo.display |= BASE_UNIT_STRING;
+        }
+        if (rec->type == IPFIX_UIE_BOOLEAN) {
+            /* RFC 7011 section 6.1.5.  Allocated, as the strings of
+             * a deregistered field are freed with it. */
+            value_string *vs = g_new0(value_string, 3);
+            vs[0].value  = 1;
+            vs[0].strptr = g_strdup("true");
+            vs[1].value  = 2;
+            vs[1].strptr = g_strdup("false");
+            hf->hfinfo.strings = vs;
+        }
+        hf->hfinfo.bitmask = 0;
+        hf->hfinfo.blurb   = (rec->description && rec->description[0]) ? g_strdup(rec->description) : NULL;
+        HFILL_INIT(*hf);
+
+        g_hash_table_insert(ipfix_uie_table, &uie->key, uie);
+        ipfix_uie_count++;
+    }
+
+    /* Add the bits of each element after it, so that they can be found
+     * from the element. */
+    unsigned num_elements = ipfix_uie_count;
+    for (unsigned e = 0; e < num_elements; e++) {
+        ipfix_uie_t *parent = &ipfix_uies[e];
+        unsigned     width  = ipfix_uie_bit_width(parent->type);
+
+        parent->first_bit = ipfix_uie_count;
+        for (unsigned i = 0; i < ipfix_uie_num_records; i++) {
+            const ipfix_uie_record_t *rec = &ipfix_uie_records[i];
+            ipfix_uie_t              *uie;
+            hf_register_info         *hf;
+            char                     *abbrev;
+            bool                      has_scale;
+            double                    scale;
+            unsigned                  bit;
+
+            if (rec->type != IPFIX_UIE_BIT ||
+                (((uint64_t)rec->pen << 16) | rec->element_id) != parent->key) {
+                continue;
+            }
+            /* Checked by ipfix_uie_update_cb() */
+            ipfix_uie_parse_scale(rec->scale, &has_scale, &scale);
+            bit = (unsigned)scale;
+            if (width == 0) {
+                report_warning("IPFIX enterprise-specific fields: %s can't have bits, as it's of type %s",
+                               parent->name, val_to_str_const(parent->type, ipfix_uie_type_vals, "Unknown"));
+                break;
+            }
+            if (bit >= width) {
+                report_warning("IPFIX enterprise-specific fields: %s is of type %s, which has no bit %u",
+                               parent->name, val_to_str_const(parent->type, ipfix_uie_type_vals, "Unknown"), bit);
+                continue;
+            }
+            abbrev = ws_strdup_printf("cflow.pie.%u.%s.%s", rec->pen, parent->name, rec->name);
+            if (g_hash_table_contains(names, abbrev)) {
+                g_free(abbrev);
+                continue;
+            }
+            g_hash_table_add(names, g_strdup(abbrev));
+
+            uie = &ipfix_uies[ipfix_uie_count];
+            hf  = &ipfix_uie_hf[ipfix_uie_count];
+            uie->key   = parent->key;
+            uie->hf_id = -1;
+            uie->type  = IPFIX_UIE_BIT;
+            uie->scale = scale;
+            uie->name  = g_strdup(rec->name);
+
+            hf->p_id           = &uie->hf_id;
+            hf->hfinfo.name    = uie->name;
+            hf->hfinfo.abbrev  = abbrev;
+            hf->hfinfo.type    = FT_BOOLEAN;
+            hf->hfinfo.display = width;
+            hf->hfinfo.strings = NULL;
+            hf->hfinfo.bitmask = UINT64_C(1) << (width - 1 - bit);
+            hf->hfinfo.blurb   = (rec->description && rec->description[0]) ? g_strdup(rec->description) : NULL;
+            HFILL_INIT(*hf);
+
+            ipfix_uie_count++;
+            parent->num_bits++;
+        }
+        if (parent->num_bits > 0 && !parent->scaled &&
+            !(ipfix_uie_hf[e].hfinfo.display & BASE_UNIT_STRING)) {
+            /* Flags are easier to read in hex */
+            ipfix_uie_hf[e].hfinfo.display = BASE_HEX;
+        }
+    }
+
+    /* Bits that belong to no element */
+    for (unsigned i = 0; i < ipfix_uie_num_records; i++) {
+        const ipfix_uie_record_t *rec = &ipfix_uie_records[i];
+        uint64_t                  key = ((uint64_t)rec->pen << 16) | rec->element_id;
+
+        if (rec->type == IPFIX_UIE_BIT && !g_hash_table_contains(ipfix_uie_table, &key)) {
+            report_warning("IPFIX enterprise-specific fields: bit %s belongs to element %u of PEN %u,"
+                           " which has no record of its own", rec->name, rec->element_id, rec->pen);
+        }
+    }
+
+    g_hash_table_destroy(names);
+    proto_register_field_array(proto_netflow, ipfix_uie_hf, ipfix_uie_count);
+}
+
+static void
+ipfix_uie_reset_cb(void)
+{
+    ipfix_uie_deregister();
+}
+
+static const ipfix_uie_t *
+ipfix_uie_lookup(uint32_t pen, uint16_t element_id)
+{
+    uint64_t key = ((uint64_t)pen << 16) | element_id;
+
+    if (ipfix_uie_table == NULL) {
+        return NULL;
+    }
+    return (const ipfix_uie_t *)g_hash_table_lookup(ipfix_uie_table, &key);
+}
+
+/* Add an enterprise-specific element described in the UAT, or return
+ * NULL if the UAT does not describe it. */
+static proto_item *
+dissect_ipfix_user_field(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+                         int offset, unsigned length, uint32_t pen, uint16_t element_id)
+{
+    const ipfix_uie_t        *uie;
+    const ipfix_uie_decode_t *dec;
+    proto_item               *ti;
+
+    uie = ipfix_uie_lookup(pen, element_id);
+    if (uie == NULL) {
+        return NULL;
+    }
+    dec = &ipfix_uie_decode[uie->type];
+
+    if (length < dec->min_length || (dec->max_length != 0 && length > dec->max_length) ||
+        (uie->type == IPFIX_UIE_FIXED_POINT && uie->scale > 8 * length)) {
+        ti = proto_tree_add_bytes_format(tree, hf_ipfix_enterprise_private_entry,
+                                         tvb, offset, length, NULL, "%s: %s",
+                                         uie->name,
+                                         tvb_bytes_to_str_punct(pinfo->pool, tvb, offset, length, ' '));
+        if (uie->type == IPFIX_UIE_FIXED_POINT && length >= dec->min_length && length <= dec->max_length) {
+            expert_add_info_format(pinfo, ti, &ei_cflow_user_field_bad_length,
+                                   "%s has %u bits before the binary point and can't be %u octets long",
+                                   uie->name, (unsigned)uie->scale, length);
+        } else {
+            expert_add_info_format(pinfo, ti, &ei_cflow_user_field_bad_length,
+                                   "%s is of type %s and can't be %u octets long",
+                                   uie->name,
+                                   val_to_str_const(uie->type, ipfix_uie_type_vals, "Unknown"),
+                                   length);
+        }
+        return ti;
+    }
+
+    if (uie->num_bits > 0) {
+        uint64_t    bits = tvb_get_uint64_with_length(tvb, offset, length, ENC_BIG_ENDIAN);
+        proto_tree *bits_tree;
+
+        if (uie->scaled) {
+            double value = (double)bits;
+
+            ti = proto_tree_add_double(tree, uie->hf_id, tvb, offset, length, value * uie->scale);
+        } else {
+            ti = proto_tree_add_item(tree, uie->hf_id, tvb, offset, length, dec->encoding);
+        }
+        bits_tree = proto_item_add_subtree(ti, ett_user_field_bits);
+        for (unsigned i = 0; i < uie->num_bits; i++) {
+            proto_tree_add_boolean(bits_tree, ipfix_uies[uie->first_bit + i].hf_id,
+                                   tvb, offset, length, bits);
+        }
+        return ti;
+    }
+
+    if (uie->scaled) {
+        double value;
+
+        switch (uie->type) {
+        case IPFIX_UIE_FLOAT32:
+            value = tvb_get_ntohieee_float(tvb, offset);
+            break;
+        case IPFIX_UIE_FLOAT64:
+            value = (length == 4) ? tvb_get_ntohieee_float(tvb, offset) : tvb_get_ntohieee_double(tvb, offset);
+            break;
+        case IPFIX_UIE_SIGNED8:
+        case IPFIX_UIE_SIGNED16:
+        case IPFIX_UIE_SIGNED32:
+        case IPFIX_UIE_SIGNED64:
+        case IPFIX_UIE_SIGNED:
+            value = (double)(int64_t)ws_sign_ext64(tvb_get_uint64_with_length(tvb, offset, length, ENC_BIG_ENDIAN),
+                                                   8 * length);
+            break;
+        default:
+            value = (double)tvb_get_uint64_with_length(tvb, offset, length, ENC_BIG_ENDIAN);
+            break;
+        }
+        if (uie->type == IPFIX_UIE_FIXED_POINT) {
+            value = ldexp(value, (int)uie->scale - 8 * (int)length);
+        } else {
+            value *= uie->scale;
+        }
+        return proto_tree_add_double(tree, uie->hf_id, tvb, offset, length, value);
+    }
+
+    if (uie->type == IPFIX_UIE_FLOAT64 && length == 4) {
+        /* proto_tree_add_item() reads 8 octets for an FT_DOUBLE */
+        double value = tvb_get_ntohieee_float(tvb, offset);
+
+        return proto_tree_add_double(tree, uie->hf_id, tvb, offset, length, value);
+    }
+
+    return proto_tree_add_item(tree, uie->hf_id, tvb, offset, length, dec->encoding);
+}
+
 static int
 pen_to_type_hf_list(uint32_t pen) {
     switch (pen) {
@@ -5445,6 +6076,23 @@ dissect_data_link_frame_section(tvbuff_t *tvb_new, packet_info *pinfo, proto_tre
     ENDTRY;
 }
 
+/* Add the length prefix of a variable-length field under its item; value_offset
+ * is where the value starts, after the prefix of vstr_len octets. */
+static void
+add_variable_length(proto_item *ti, tvbuff_t *tvb, int value_offset, int vstr_len,
+                    int string_len_short, int string_len_long)
+{
+    proto_tree *string_tree;
+
+    string_tree = proto_item_add_subtree(ti, ett_str_len);
+    proto_tree_add_uint(string_tree, hf_string_len_short, tvb,
+                        value_offset-vstr_len, 1, string_len_short);
+    if (vstr_len == 3) {
+        proto_tree_add_uint(string_tree, hf_string_len_long, tvb,
+                            value_offset-2, 2, string_len_long);
+    }
+}
+
 static unsigned
 // NOLINTNEXTLINE(misc-no-recursion)
 dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, int offset,
@@ -5555,6 +6203,15 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
             }
             offset += vstr_len;
             if (length == 0) {
+                /* Not every decoder below handles an empty value, so skip
+                 * the field; but show an empty field described in the
+                 * ipfix_enterprise_fields UAT, whose decoder does. */
+                if ((hdrinfo_p->vspec == 10) && (type & 0x8000) && (pen != REVPEN)) {
+                    ti = dissect_ipfix_user_field(tvb, pinfo, pdutree, offset, 0, pen, type & 0x7fff);
+                    if (ti) {
+                        add_variable_length(ti, tvb, offset, vstr_len, string_len_short, string_len_long);
+                    }
+                }
                 continue;
             }
             gen_str_offset = offset;
@@ -13106,6 +13763,12 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
             /* END Juniper Networks */
 
         default:  /* Unknown Field ID */
+            if ((hdrinfo_p->vspec == 10) && (type & 0x8000) && (pen != REVPEN)) {
+                ti = dissect_ipfix_user_field(tvb, pinfo, pdutree, offset, length, pen, masked_type);
+                if (ti) {
+                    break;
+                }
+            }
             if ((hdrinfo_p->vspec == 9) || (pen == REVPEN)) {
                 if (length > 0) {
                     ti = proto_tree_add_bytes_format_value(pdutree, hf_cflow_unknown_field_type,
@@ -13140,13 +13803,7 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
         } /* switch (pen_type) */
 
         if (ti && (vstr_len != 0)) {
-            string_tree = proto_item_add_subtree(ti, ett_str_len);
-            proto_tree_add_uint(string_tree, hf_string_len_short, tvb,
-                                gen_str_offset-vstr_len, 1, string_len_short);
-            if (vstr_len == 3) {
-                proto_tree_add_uint(string_tree, hf_string_len_long, tvb,
-                                    gen_str_offset-2, 2, string_len_long);
-            }
+            add_variable_length(ti, tvb, gen_str_offset, vstr_len, string_len_short, string_len_long);
         }
 
         if (ti && (pen == REVPEN)) {
@@ -13314,17 +13971,30 @@ dissect_v9_v10_template_fields(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree
                 }
             } else {
                 int fields_type_pen = pen_to_type_hf_list(pen);
+                const ipfix_uie_t *uie = ipfix_uie_lookup(pen, type&0x7fff);
                 if (fields_type_pen != TF_NO_VENDOR_INFO) {
+                    const char *type_str;
                     proto_tree_add_item(field_tree, *v10_template_type_hf_list[fields_type_pen],
                                         tvb, offset, 2, ENC_BIG_ENDIAN);
-                    proto_item_append_text(field_item, ": %s",
-                                           val_to_str_ext(pinfo->pool, type&0x7fff, v10_template_type_vse_list[fields_type_pen], "Unknown(%d)"));
+                    type_str = try_val_to_str_ext(type&0x7fff, v10_template_type_vse_list[fields_type_pen]);
+                    if (type_str) {
+                        proto_item_append_text(field_item, ": %s", type_str);
+                    } else if (uie) {
+                        proto_item_append_text(field_item, ": %s", uie->name);
+                    } else {
+                        proto_item_append_text(field_item, ": Unknown(%d)", type&0x7fff);
+                    }
                 } else { /* Private Enterprise */
                     proto_item *pen_ti;
                     pen_ti = proto_tree_add_item(field_tree, hf_cflow_template_ipfix_field_type_enterprise,
                                                  tvb, offset, 2, ENC_BIG_ENDIAN);
-                    proto_item_append_text(pen_ti, " [pen: %s]", pen_str);
-                    proto_item_append_text(field_item, ": %3u [pen: %s]", type&0x7fff, pen_str);
+                    if (uie) {
+                        proto_item_append_text(pen_ti, " (%s) [pen: %s]", uie->name, pen_str);
+                        proto_item_append_text(field_item, ": %s [pen: %s]", uie->name, pen_str);
+                    } else {
+                        proto_item_append_text(pen_ti, " [pen: %s]", pen_str);
+                        proto_item_append_text(field_item, ": %3u [pen: %s]", type&0x7fff, pen_str);
+                    }
                 }
             }
         }
@@ -22710,8 +23380,8 @@ proto_register_netflow(void)
           NULL, HFILL}
         },
         {&hf_string_len_long,
-         {"String_len_short", "cflow.string_len_long",
-          FT_UINT8, BASE_DEC, NULL, 0x0,
+         {"String_len_long", "cflow.string_len_long",
+          FT_UINT16, BASE_DEC, NULL, 0x0,
           NULL, HFILL}
         },
         {&hf_cflow_mpls_label,
@@ -22753,7 +23423,8 @@ proto_register_netflow(void)
         &ett_resiliency,
         &ett_data_link_frame_sec,
         &ett_srhflagsipv6,
-        &ett_gtpflags
+        &ett_gtpflags,
+        &ett_user_field_bits
     };
 
     static ei_register_info ei[] = {
@@ -22796,7 +23467,24 @@ proto_register_netflow(void)
         { &ei_cflow_subtemplate_bad_length,
           { "cflow.subtemplate_bad_length", PI_UNDECODED, PI_WARN,
             "SubTemplateList bad length", EXPFILL}},
+        { &ei_cflow_user_field_bad_length,
+          { "cflow.user_field_bad_length", PI_MALFORMED, PI_WARN,
+            "Length does not fit the data type of the user-defined field", EXPFILL}},
     };
+
+    static uat_field_t ipfix_uie_uat_fields[] = {
+        UAT_FLD_DEC(ipfix_uie, pen, "PEN", "Private Enterprise Number"),
+        UAT_FLD_DEC(ipfix_uie, element_id, "Element ID", "Information Element ID, from 0 to 32767"),
+        UAT_FLD_CSTRING(ipfix_uie, name, "Name", "Name of the Information Element; the field is cflow.pie.<PEN>.<name>"),
+        UAT_FLD_VS(ipfix_uie, type, "Type", ipfix_uie_type_vals, "Abstract data type (RFC 7012 section 3.1)"),
+        UAT_FLD_CSTRING(ipfix_uie, scale, "Scale", "For a numeric type, a number the value is multiplied by;"
+                        " for fixedPoint, the number of bits before the binary point;"
+                        " for bit, the number of the bit, from 0 for the most significant"),
+        UAT_FLD_CSTRING(ipfix_uie, units, "Units", "For a numeric type, the units of the value after scaling"),
+        UAT_FLD_CSTRING(ipfix_uie, description, "Description", "Description of the Information Element"),
+        UAT_END_FIELDS
+    };
+    uat_t *ipfix_uie_uat;
 
     module_t *netflow_module;
     expert_module_t* expert_netflow;
@@ -22846,6 +23534,28 @@ proto_register_netflow(void)
                                    "TCP flags: Decode first two bits of 1 byte TCP flags",
                                    "Whether the first two bits of 1 byte TCP flags should be decoded as CWR and ECE or reserved.",
                                    &netflow_preference_tcpflags_1byte_cwr);
+
+    ipfix_uie_uat = uat_new("IPFIX Enterprise-Specific Fields",
+                            sizeof(ipfix_uie_record_t),
+                            "ipfix_enterprise_fields",
+                            true,
+                            &ipfix_uie_records,
+                            &ipfix_uie_num_records,
+                            /* registers fields, so affects dissection and the set of fields */
+                            UAT_AFFECTS_DISSECTION|UAT_AFFECTS_FIELDS,
+                            NULL,
+                            ipfix_uie_copy_cb,
+                            ipfix_uie_update_cb,
+                            ipfix_uie_free_cb,
+                            ipfix_uie_post_update_cb,
+                            ipfix_uie_reset_cb,
+                            ipfix_uie_uat_fields);
+
+    prefs_register_uat_preference(netflow_module, "ipfix_enterprise_fields",
+                                  "IPFIX enterprise-specific fields",
+                                  "A table naming IPFIX Information Elements of Private Enterprise Numbers"
+                                  " and giving their data types, so that they are decoded and can be filtered on",
+                                  ipfix_uie_uat);
 
     v9_v10_tmplt_table = wmem_map_new_autoreset(wmem_epan_scope(), wmem_file_scope(), v9_v10_tmplt_table_hash, v9_v10_tmplt_table_equal);
 }
